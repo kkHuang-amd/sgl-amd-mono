@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM), MIT License,
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors:
+# atom/model_ops/deepseek_v41/mhc.py
+"""Single-Pass mHC math; incoming pre-mix belongs to the previous sublayer."""
+
+from dataclasses import dataclass
+
+import torch
+import triton
+import triton.language as tl
+from aiter import mhc_post
+
+
+@triton.jit
+def _collapse_kernel(
+    pre_ptr,
+    x_ptr,
+    out_ptr,
+    hidden_size: tl.constexpr,
+    hc_mult: tl.constexpr,
+    pre_stride_t: tl.constexpr,
+    pre_stride_m: tl.constexpr,
+    x_stride_t: tl.constexpr,
+    x_stride_m: tl.constexpr,
+    x_stride_h: tl.constexpr,
+    out_stride_t: tl.constexpr,
+    out_stride_h: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token_idx = tl.program_id(0).to(tl.int64)
+    offsets = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = offsets < hidden_size
+
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for mix_idx in tl.static_range(0, hc_mult):
+        pre = tl.load(pre_ptr + token_idx * pre_stride_t + mix_idx * pre_stride_m).to(
+            tl.float32
+        )
+        x = tl.load(
+            x_ptr
+            + token_idx * x_stride_t
+            + mix_idx * x_stride_m
+            + offsets * x_stride_h,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        acc += pre * x
+
+    tl.store(
+        out_ptr + token_idx * out_stride_t + offsets * out_stride_h, acc, mask=mask
+    )
+
+
+def collapse_streams(residual, pre_mix):
+    """BF16 residual streams weighted by FP32 pre-mix, as `collapse()` does."""
+    num_tokens, hc_mult, hidden_size = residual.shape
+    out = torch.empty(
+        num_tokens, hidden_size, dtype=residual.dtype, device=residual.device
+    )
+    if num_tokens == 0:
+        return out
+    block_h = 1024
+    _collapse_kernel[(num_tokens, triton.cdiv(hidden_size, block_h))](
+        pre_mix,
+        residual,
+        out,
+        hidden_size,
+        hc_mult,
+        pre_mix.stride(0),
+        pre_mix.stride(1),
+        residual.stride(0),
+        residual.stride(1),
+        residual.stride(2),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_H=block_h,
+        num_warps=4,
+        # Keep the multiply and the sum separate, as the torch body has them.
+        enable_fp_fusion=False,
+    )
+    return out
+
+
+def initial_pre_mix(rows_shape, hc_mult: int, device) -> torch.Tensor:
+    """The embedding's pre gates, ``rows_shape + (hc_mult,)`` fp32: 1 on the
+    first stream, 0 on the others."""
+    pre_mix = torch.zeros((*rows_shape, hc_mult), dtype=torch.float32, device=device)
+    pre_mix[..., 0] = 1
+    return pre_mix
+
+
+@dataclass(frozen=True)
+class SinglePassHCState:
+    """The residual between two sublayers, and the post step one of them owes.
+
+    A sublayer's post expands its output back over the streams and the next
+    sublayer's pre projects the result; AITER does both in one kernel, so the
+    post is carried here and folded in there. `settle` pays it for the seams
+    that cannot fold -- an Engram layer, and the end of the stack. `residual`
+    is the value BEFORE that post, so nothing reads it while `pending` is set.
+    """
+
+    residual: torch.Tensor
+    pre_mix: torch.Tensor
+    pending: torch.Tensor | None = None
+    post_mix: torch.Tensor | None = None
+    combination: torch.Tensor | None = None
+
+    def settle(self):
+        """This state with any owed post applied, so `residual` is current."""
+        if self.pending is None:
+            return self
+        return SinglePassHCState(
+            expand_residual(
+                self.pending, self.residual, self.post_mix, self.combination
+            ),
+            self.pre_mix,
+        )
+
+    def fields(self):
+        """The five tensors, in constructor order."""
+        return (
+            self.residual,
+            self.pre_mix,
+            self.pending,
+            self.post_mix,
+            self.combination,
+        )
+
+    def _reduce_owed(self, pre_mix=None):
+        """An owed post and the stream reduction after it as one
+        `aiter.mhc_post_reduce` (the ``pre_mix`` weighted sum, or with
+        ``pre_mix=None`` the mean), shaped like one stream. None unless a post
+        is owed and `post_reduce_supported` holds; the caller then settles and
+        reduces in two steps."""
+        if self.pending is None or not post_reduce_supported(
+            self.pending, self.residual
+        ):
+            return None
+        *outer, _, hidden = self.residual.shape
+        return post_reduce_streams(
+            self.pending, self.residual, self.post_mix, self.combination, pre_mix
+        ).view(*outer, hidden)
+
+    def collapse(self):
+        """BF16 streams weighted by the FP32 pre-mix, settling an owed post.
+
+        The Triton body is the same expression in one launch instead of four,
+        and keeps its multiply and sum apart so the two agree to the bit. The
+        torch one stays for callers off the GPU. An owed post and the collapse
+        run as one aiter launch where `post_reduce_supported` holds.
+        """
+        fused = self._reduce_owed(self.pre_mix)
+        if fused is not None:
+            return fused
+        residual = self.settle().residual
+        if not residual.is_cuda:
+            return (
+                (residual.float() * self.pre_mix.unsqueeze(-1))
+                .sum(-2)
+                .to(residual.dtype)
+            )
+        *outer, hc_mult, hidden = residual.shape
+        # `view`, not `reshape`: a residual that stopped being contiguous
+        # should raise rather than be copied, because that copy is the launch
+        # this saves, paid twice.
+        return collapse_streams(
+            residual.view(-1, hc_mult, hidden),
+            self.pre_mix.view(-1, hc_mult),
+        ).view(*outer, hidden)
+
+
+def expand_residual(sublayer_output, residual, post_mix, combination):
+    """combination[..., input_stream, output_stream], with FP32 accumulation.
+
+    The torch body materializes a [tokens, hc, hc, dim] product before reducing
+    it. `aiter.mhc_post` is the same expression as one ROCm op, and it is the
+    one V4 and vLLM's ROCm V4.1 both call here, where aiter says it runs
+    (`mhc_post_supported`, asked through `_aiter_serves`). That is also what
+    keeps the small-hidden reference tests, which demand bit-exactness against
+    the pinned model, on the body below.
+    """
+    hc_mult, hidden = residual.shape[-2], residual.shape[-1]
+    if _aiter_serves(hidden, hc_mult, residual.dtype, False):
+        flat = residual.view(-1, hc_mult, hidden)
+        rows = flat.shape[0]
+        out = torch.empty_like(flat)
+        mhc_post(
+            out,
+            sublayer_output.view(rows, hidden),
+            flat,
+            post_mix.view(rows, hc_mult, 1),
+            combination.view(rows, hc_mult, hc_mult),
+        )
+        return out.view_as(residual)
+    mixed = (combination.unsqueeze(-1) * residual.float().unsqueeze(-2)).sum(-3)
+    return (mixed + post_mix.unsqueeze(-1) * sublayer_output.float().unsqueeze(-2)).to(
+        sublayer_output.dtype
+    )
+
+
+@torch.compiler.assume_constant_result
+def _aiter_serves(hidden_size: int, hc_mult: int, dtype: torch.dtype, reduce: bool):
+    """aiter's own answer to whether `mhc_post` (with ``reduce``,
+    `mhc_post_reduce`) runs this shape, so ATOM does not restate its tile
+    dispatch. A traced forward takes the answer as a constant: the query
+    reads the live GPU arch, which Dynamo must not trace into."""
+    from aiter import mhc_post_reduce_supported, mhc_post_supported
+
+    query = mhc_post_reduce_supported if reduce else mhc_post_supported
+    return query(hidden_size, hc_mult, dtype)
+
+
+def post_reduce_supported(pending, residual) -> bool:
+    """Where an owed post and the stream reduction after it run as one
+    `aiter.mhc_post_reduce`: aiter takes the shape and dtype
+    (`mhc_post_reduce_supported`), the residual is on the GPU, and both
+    operands are contiguous."""
+    return (
+        residual.is_cuda
+        and residual.is_contiguous()
+        and pending.is_contiguous()
+        and _aiter_serves(residual.shape[-1], residual.shape[-2], residual.dtype, True)
+    )
+
+
+def post_reduce_streams(pending, residual, post_mix, combination, pre_mix=None):
+    """`settle()` and then `collapse_streams` -- or, with ``pre_mix=None``,
+    the mean over the streams -- as one `aiter.mhc_post_reduce`, which never
+    writes the settled residual. aiter computes each stream with `mhc_post`'s
+    own body and reduces it as those two do (FP32, streams in order, products
+    and sums rounded apart), so the result is the two-kernel path's to the
+    bit. Callers check `post_reduce_supported` first."""
+    from aiter import mhc_post_reduce
+
+    hc_mult, hidden = residual.shape[-2], residual.shape[-1]
+    flat = residual.view(-1, hc_mult, hidden)
+    rows = flat.shape[0]
+    out = torch.empty(rows, hidden, dtype=residual.dtype, device=residual.device)
+    mhc_post_reduce(
+        out,
+        pending.view(rows, hidden),
+        flat,
+        post_mix.reshape(rows, hc_mult, 1).contiguous(),
+        combination.reshape(rows, hc_mult, hc_mult).contiguous(),
+        None if pre_mix is None else pre_mix.reshape(rows, hc_mult).contiguous(),
+    )
+    return out
