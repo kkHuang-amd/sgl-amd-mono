@@ -1,7 +1,10 @@
 sgl-amd-mono
 Copyright 2026 SGLang contributors. Licensed under the Apache License 2.0.
 
-Portions are adapted from ROCm/ATOM (https://github.com/ROCm/ATOM): the shared
+Portions are adapted from ROCm/ATOM (https://github.com/ROCm/ATOM): the persistent
+DeepSeek-V4.1 decode kernels and their host side
+(sgl_amd_mono/deepseek_v41/persistent/gfx950/mono, .../gfx950/decode and parts of
+.../native), the shared
 device primitives, the DeepSeek-V4.1 seam and MoE stages, the DeepSeek-V4.1
 indexer (by way of sgl-project/sglang#43984), the DeepSeek-V4 layer kernel,
 its weight packing and host runner (ROCm/ATOM#2559), and the Kimi-K3 helpers
