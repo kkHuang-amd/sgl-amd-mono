@@ -69,10 +69,16 @@ def agreed(piece: str, why) -> bool | None:
     return _AGREED[piece]
 
 
-def install() -> None:
-    """Once a process, before the DSpark worker and the graphs are built."""
+def verdict(piece: str) -> bool | None:
+    """The piece's verdict where ``agreed`` made it, else None (no collective)."""
+    return _AGREED.get(piece)
+
+
+def install(pieces=None) -> bool:
+    """Once a process, before the DSpark worker and the graphs are built; ``pieces``: a build's
+    own list of modules instead of this package's. Whether they were installed now."""
     if _INSTALLED or os.environ.get(ENV, "1") == "0":
-        return
+        return False
     _INSTALLED.append(True)
     from sgl_amd_mono.deepseek_v41.glue import (
         accept,
@@ -82,8 +88,9 @@ def install() -> None:
         prefill,
     )
 
-    for piece in (metadata, accept, inject, draft_head, prefill):
+    for piece in pieces or (metadata, accept, inject, draft_head, prefill):
         piece.install()
+    return True
 
 
 def prewarm(device) -> None:
