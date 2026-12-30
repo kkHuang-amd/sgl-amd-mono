@@ -1655,6 +1655,9 @@ def _build(model, hf_config, ctx) -> _Built:
     from .native.ordered_prefill import install as install_prefill
 
     install_prefill(model)
+    from .native.prefill_moe import install as install_prefill_moe
+
+    install_prefill_moe(model)
     runner.prepare_mix(layers)
     runner.set_deadline(ctx.deadline_s)
     k2i = any(L.module.self_attn.indexer is not None for L in layers.values())
