@@ -14,11 +14,13 @@
 """Device primitives of the mono kernels: wave ops, hardware math, packing and buffer access."""
 
 import contextlib
+import itertools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
@@ -109,6 +111,44 @@ def fresh(v):
             "v_mov_b32 $0, $1",
             "=v,v",
             has_side_effects=True,
+        )
+    )
+
+
+_KERNARG_TAG = [itertools.count(), None]
+
+
+def _kernarg_tag():
+    """The next string of the current trace (a new MLIR context restarts the counter)."""
+    ctx = ir.Context.current
+    if ctx is not _KERNARG_TAG[1]:
+        _KERNARG_TAG[0], _KERNARG_TAG[1] = itertools.count(), ctx
+    return f"f{next(_KERNARG_TAG[0])}"
+
+
+def own_kernarg_s64(v):
+    """A wave-uniform Int64 kernel argument through an ``s_mov_b64`` of an asm string of its
+    own (no side effects: it schedules freely), a value LLVM cannot merge with another: not
+    a part of a merged 4- / 8-dword kernarg load whose whole tuple is held in SGPRs across
+    the kernel (ROCm/ATOM 55f811b4c, atom/mono/device/ops.py)."""
+    return fx.Int64(
+        llvm.inline_asm(
+            T.i64,
+            [fx.Int64(v).ir_value()],
+            f"s_mov_b64 $0, $1 ; {_kernarg_tag()}",
+            "=s,s",
+        )
+    )
+
+
+def own_kernarg_s32(v):
+    """``own_kernarg_s64`` for a wave-uniform Int32 (``s_mov_b32``)."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [fx.Int32(v).ir_value()],
+            f"s_mov_b32 $0, $1 ; {_kernarg_tag()}",
+            "=s,s",
         )
     )
 
@@ -248,6 +288,21 @@ def wave_max(v):
     return fx.coop.warp_reduce(v, fx.ReductionOp.MAX, width=WAVE)
 
 
+def wave_max_i32(v):
+    """The wave's signed max of an Int32, in every lane; every lane of a 64-lane wave
+    active. Each 16-lane row rotated by 8, 4, 2, 1 (DPP row_ror, which folds into its
+    v_max_i32), then the rows crossed by the permlane swaps."""
+    assert WAVE == 64
+    v = fx.Int32(v)
+    for r in (8, 4, 2, 1):
+        v = fx.max(
+            v, fx.Int32(update_dpp_i32(fx.Int32(0), v, 0x120 + r, 0xF, 0xF, True))
+        )
+    for off in (16, 32):
+        v = xred(v, off, fx.max)
+    return v
+
+
 def wave_umax(v):
     """Unsigned wave maximum, returned as i32 bits for packed routing keys."""
     return fx.Int32(fx.coop.warp_reduce(fx.Uint32(v), fx.ReductionOp.MAX, width=WAVE))
@@ -286,6 +341,27 @@ def wave_incl_scan(v, lane):
         v = v + ((lane & off) != 0).select(o, 0)
         blk = blk + o
     return v
+
+
+def wave_prefix_dpp(v, op=_add):
+    """Inclusive prefix ``op`` (sum by default; ``fx.max`` of values >= 0) of an Int32 or
+    Float32 over a 64-lane wave in lane order: DPP row shifts within 16-lane rows, then the
+    row broadcasts 15 and 31 (ROCm/ATOM ``device.ops``). A lane shifted in from outside
+    its row reads 0."""
+    assert WAVE == 64
+    is_f = isinstance(v, fx.Float32)
+    v = v if is_f else fx.Int32(v)
+    for ctrl, rows in ((0x111, 0xF), (0x112, 0xF), (0x114, 0xF), (0x118, 0xF),
+                       (0x142, 0xA), (0x143, 0xC)):  # fmt: skip
+        bits = v.bitcast(fx.Int32) if is_f else v
+        moved = fx.Int32(update_dpp_i32(fx.Int32(0), bits, ctrl, rows, 0xF, False))
+        v = op(v, moved.bitcast(fx.Float32) if is_f else moved)
+    return v
+
+
+def readlane(v, src_lane):
+    """Lane ``src_lane``'s Int32 ``v`` (wave-uniform)."""
+    return fx.Int32(rocdl.readlane(T.i32, fx.Int32(v), fx.Int32(src_lane)))
 
 
 @flyc.jit
