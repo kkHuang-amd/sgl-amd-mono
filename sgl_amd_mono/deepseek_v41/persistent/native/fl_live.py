@@ -44,7 +44,7 @@ waits = 0  # draft context launches in graphs (``ctx.py``): each waits for a par
 
 
 # what a raised flag does to its request: "end" (``kv_end.py``) or "log"
-MODE = "log"
+MODE = "end"
 
 
 # ---- what a task reads ----

@@ -296,6 +296,9 @@ def install(layers, runner):
     from .fl_live import install as read_flags
 
     read_flags(_active)
+    from .kv_end import install as end_requests
+
+    end_requests()
     from .wp_live import install as fill_up
 
     fill_up()
