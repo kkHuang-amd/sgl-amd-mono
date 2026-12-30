@@ -230,6 +230,13 @@ class _Draft:
 def _build(model, hf_config, ctx) -> _Draft:
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_amd_mono.deepseek_v41.persistent.serves import serves
+
+    if serves(ctx.isa, get_parallel().tp_size):
+        from sgl_amd_mono.deepseek_v41.persistent import draft as persistent
+
+        return persistent._build(model, hf_config, ctx)
+
     from sgl_amd_mono.deepseek_v41.gfx950.runner import DSV41MonoRunner
 
     first = len(target.ROPE_TABLES)

@@ -216,6 +216,7 @@ MODELS = {
         "kernel_tests": [
             "test/kernels/test_deepseek_v41_kernels.py",
             "test/kernels/test_deepseek_v41_k2i.py",
+            "test/kernels/test_deepseek_v41_persistent_kernels.py",
         ],
         "e2e_tests": ["test/e2e/test_deepseek_v41_server.py"],
         "microbench": [
